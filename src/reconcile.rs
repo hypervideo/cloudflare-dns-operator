@@ -229,6 +229,8 @@ pub async fn apply(resource: Arc<CloudflareDNSRecord>, ctx: Arc<Context>) -> Res
         conditions: Some(vec![condition]),
     };
 
+    write_status(&live, &ctx, status).await?;
+
     if needs_initial_dns_check && ctx.do_dns_check {
         let _ = ctx
             .dns_check_tx
@@ -239,7 +241,7 @@ pub async fn apply(resource: Arc<CloudflareDNSRecord>, ctx: Arc<Context>) -> Res
             .await;
     }
 
-    write_status(&live, &ctx, status).await
+    Ok(())
 }
 
 /// Runs before the resource is deleted. Deletes the DNS record from Cloudflare unless another non-deleting
