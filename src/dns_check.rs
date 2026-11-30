@@ -152,6 +152,25 @@ impl FromStr for Nameserver {
     }
 }
 
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum BatchKind {
+    FullList,
+    SingleRequest,
+    PendingRetry,
+}
+
+fn drop_if_pending_expired(pending_retries: &mut HashMap<(String, String), Instant>, key: &(String, String)) -> bool {
+    if pending_retries
+        .get(key)
+        .is_none_or(|deadline| *deadline <= Instant::now())
+    {
+        pending_retries.remove(key);
+        true
+    } else {
+        false
+    }
+}
+
 fn arm_pending_retry(
     pending_retries: &mut HashMap<(String, String), Instant>,
     pending_timer: &mut tokio::time::Interval,
@@ -200,11 +219,11 @@ pub fn start_dns_check(
         let client = ctx.client.clone();
 
         loop {
-            let (resources, is_full_list) = tokio::select! {
+            let (resources, batch_kind) = tokio::select! {
                 _ = timer.tick() => {
                     let api = Api::<CloudflareDNSRecord>::all(client.clone());
                     match api.list(&ListParams::default()).await {
-                        Ok(resources) => (resources.into_iter().collect(), true),
+                        Ok(resources) => (resources.into_iter().collect(), BatchKind::FullList),
                         Err(err) => {
                             error!("Failed to list CloudflareDNSRecord resources: {:?}", err);
                             continue;
@@ -230,7 +249,7 @@ pub fn start_dns_check(
                                         pending_retry_interval,
                                         pending_retry_cap,
                                     );
-                                    (vec![resource], false)
+                                    (vec![resource], BatchKind::SingleRequest)
                                 }
                                 Ok(None) => {
                                     pending_retries.remove(&(namespace, name));
@@ -263,7 +282,11 @@ pub fn start_dns_check(
                     let mut keys: Vec<(String, String)> = pending_retries.keys().cloned().collect();
                     keys.sort();
                     let mut batch = Vec::with_capacity(keys.len());
-                    for (namespace, name) in keys {
+                    for key in keys {
+                        if drop_if_pending_expired(&mut pending_retries, &key) {
+                            continue;
+                        }
+                        let (namespace, name) = key;
                         match Api::<CloudflareDNSRecord>::namespaced(client.clone(), &namespace).get_opt(&name).await {
                             Ok(Some(resource)) => batch.push(resource),
                             Ok(None) => {
@@ -277,11 +300,11 @@ pub fn start_dns_check(
                     if batch.is_empty() {
                         continue;
                     }
-                    (batch, false)
+                    (batch, BatchKind::PendingRetry)
                 }
             };
 
-            if is_full_list {
+            if batch_kind == BatchKind::FullList {
                 let live_keys: HashSet<String> = resources
                     .iter()
                     .filter(|resource| resource.metadata.deletion_timestamp.is_none())
@@ -335,9 +358,16 @@ pub fn start_dns_check(
                     error!("Resource has no namespace: {:?}", resource);
                     continue;
                 };
+                let pending_key = (ns.clone(), name.clone());
 
                 if resource.metadata.deletion_timestamp.is_some() {
-                    pending_retries.remove(&(ns, name));
+                    pending_retries.remove(&pending_key);
+                    continue;
+                }
+
+                if batch_kind == BatchKind::PendingRetry
+                    && drop_if_pending_expired(&mut pending_retries, &pending_key)
+                {
                     continue;
                 }
 
@@ -357,13 +387,19 @@ pub fn start_dns_check(
                     continue;
                 };
 
+                if batch_kind == BatchKind::PendingRetry
+                    && drop_if_pending_expired(&mut pending_retries, &pending_key)
+                {
+                    continue;
+                }
+
                 let ty = resource.spec.ty.unwrap_or_default();
 
                 let dns_record_data = match dns_lookup::resolve(qname, ty, nameserver_addr).await {
                     Ok(Some(it)) => it,
                     Ok(None) => {
                         error!("Unable to resolve unsupported DNS record type: {ty:?} for {label:?}");
-                        pending_retries.remove(&(ns, name));
+                        pending_retries.remove(&pending_key);
                         continue;
                     }
                     Err(err) => {
@@ -385,7 +421,7 @@ pub fn start_dns_check(
                 };
 
                 if matches {
-                    pending_retries.remove(&(ns, name));
+                    pending_retries.remove(&pending_key);
                 }
 
                 if changed {
@@ -712,6 +748,125 @@ mod tests {
         })
         .await
         .expect("pending retry test timed out");
+
+        dns_server.abort();
+        drop(dns_check_tx);
+        drop(ctx);
+        mock_api.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pending_retry_skips_expired_entry_in_slow_batch() {
+        let answers = Arc::new(StdMutex::new(HashMap::new()));
+        let query_counts = Arc::new(StdMutex::new(HashMap::new()));
+        let (dns_addr, dns_server) = spawn_toggleable_dns_server(answers, query_counts.clone()).await;
+
+        let (mock_service, mut handle) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let client = kube::Client::new(mock_service, "app");
+        let (dns_check_tx, dns_check_rx) = mpsc::channel(16);
+        let ctx = Arc::new(Context {
+            client,
+            cloudflare_api: CloudflareApi::new("dummy".to_string()),
+            do_dns_check: true,
+            dns_check_tx: dns_check_tx.clone(),
+            dns_lookup_success: Default::default(),
+            reconcile_lock: Default::default(),
+        });
+
+        let rec_a = make_record("slow-a", "uid-sa", "slow-a.example.com", "1.2.3.4");
+        let rec_b = make_record("slow-b", "uid-sb", "slow-b.example.com", "5.6.7.8");
+        let rec_a_api = rec_a.clone();
+        let rec_b_api = rec_b.clone();
+        let list_done = Arc::new(tokio::sync::Notify::new());
+        let list_done_api = list_done.clone();
+        let get_counts = Arc::new(StdMutex::new(HashMap::<String, usize>::new()));
+        let get_counts_api = get_counts.clone();
+
+        let mock_api = tokio::spawn(async move {
+            while let Some((req, respond)) = handle.next_request().await {
+                let body = match (req.method(), req.uri().path()) {
+                    (&Method::GET, "/apis/dns.cloudflare.com/v1alpha1/cloudflarednsrecords") => {
+                        list_done_api.notify_one();
+                        json!({
+                            "apiVersion": "dns.cloudflare.com/v1alpha1",
+                            "kind": "CloudflareDNSRecordList",
+                            "metadata": {},
+                            "items": []
+                        })
+                        .to_string()
+                    }
+                    (&Method::GET, "/apis/dns.cloudflare.com/v1alpha1/namespaces/app/cloudflarednsrecords/slow-a") => {
+                        let n = {
+                            let mut counts = get_counts_api.lock().unwrap();
+                            let entry = counts.entry("slow-a".to_string()).or_insert(0);
+                            *entry += 1;
+                            *entry
+                        };
+                        if n >= 2 {
+                            tokio::time::sleep(Duration::from_millis(140)).await;
+                        }
+                        serde_json::to_string(&rec_a_api).unwrap()
+                    }
+                    (&Method::GET, "/apis/dns.cloudflare.com/v1alpha1/namespaces/app/cloudflarednsrecords/slow-b") => {
+                        *get_counts_api.lock().unwrap().entry("slow-b".to_string()).or_insert(0) += 1;
+                        serde_json::to_string(&rec_b_api).unwrap()
+                    }
+                    (method, path) => panic!("unexpected request: {method} {path}"),
+                };
+                respond.send_response(
+                    Response::builder()
+                        .status(200)
+                        .body(Body::from(body.into_bytes()))
+                        .unwrap(),
+                );
+            }
+        });
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let stream = start_dns_check(
+                ctx.clone(),
+                dns_check_rx,
+                Some(Duration::from_secs(3600)),
+                Nameserver::Addr(dns_addr),
+                Duration::from_millis(30),
+                Duration::from_millis(90),
+            );
+            futures::pin_mut!(stream);
+
+            tokio::select! {
+                item = stream.next() => panic!("unexpected yield on empty list: {item:?}"),
+                _ = list_done.notified() => {}
+            }
+
+            dns_check_tx
+                .send(DnsCheckRequest::CheckSingleRecord {
+                    name: "slow-a".to_string(),
+                    namespace: "app".to_string(),
+                })
+                .await
+                .unwrap();
+            dns_check_tx
+                .send(DnsCheckRequest::CheckSingleRecord {
+                    name: "slow-b".to_string(),
+                    namespace: "app".to_string(),
+                })
+                .await
+                .unwrap();
+
+            tokio::select! {
+                item = stream.next() => panic!("unexpected yield for unresolved records: {item:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(280)) => {}
+            }
+
+            // slow-a's retry GET took 140ms, pushing both records past their 90ms deadline.
+            // Neither slow-b's retry GET nor slow-a's retry DNS lookup should start after expiry.
+            assert_eq!(get_counts.lock().unwrap().get("slow-a").copied(), Some(2));
+            assert_eq!(get_counts.lock().unwrap().get("slow-b").copied(), Some(1));
+            assert_eq!(query_counts.lock().unwrap().get("slow-a.example.com").copied(), Some(1));
+            assert_eq!(query_counts.lock().unwrap().get("slow-b.example.com").copied(), Some(1));
+        })
+        .await
+        .expect("slow batch retry test timed out");
 
         dns_server.abort();
         drop(dns_check_tx);
