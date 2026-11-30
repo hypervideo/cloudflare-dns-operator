@@ -2703,7 +2703,7 @@ mod tests {
             }
         });
 
-        {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
             // 1. Active DNS check succeeds for old_record (uid-1) and caches the positive result.
             let stream = crate::dns_check::start_dns_check(
                 ctx.clone(),
@@ -2712,10 +2712,7 @@ mod tests {
                 dns_addr,
             );
             futures::pin_mut!(stream);
-            let obj_ref = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-                .await
-                .expect("dns_check timed out")
-                .expect("dns_check yielded object ref");
+            let obj_ref = stream.next().await.expect("dns_check yielded object ref");
             assert_eq!(obj_ref.name, "relay-0");
             assert_eq!(ctx.dns_lookup_success.lock().await.len(), 1);
 
@@ -2747,10 +2744,7 @@ mod tests {
             let mut recreated_with_status = recreated;
             recreated_with_status.status = Some(sample_status("zone-1", "rec-2"));
             *current_live.lock().unwrap() = recreated_with_status.clone();
-            let obj_ref = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
-                .await
-                .expect("fresh dns_check timed out")
-                .expect("fresh dns_check yielded object ref");
+            let obj_ref = stream.next().await.expect("fresh dns_check yielded object ref");
             assert_eq!(obj_ref.name, "relay-0");
 
             apply(Arc::new(recreated_with_status), ctx.clone())
@@ -2762,7 +2756,9 @@ mod tests {
                 "fresh DNS check should mark recreated record Ready"
             );
             assert_eq!(status["conditions"][0]["status"], "True");
-        }
+        })
+        .await
+        .expect("recreated-record DNS check scenario timed out");
 
         dns_server.abort();
         drop(ctx);
