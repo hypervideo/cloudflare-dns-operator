@@ -2720,7 +2720,9 @@ mod tests {
                 ctx.clone(),
                 dns_check_rx,
                 Some(std::time::Duration::from_secs(3600)),
-                dns_addr,
+                dns_addr.into(),
+                crate::dns_check::DEFAULT_PENDING_RETRY_INTERVAL,
+                crate::dns_check::DEFAULT_PENDING_RETRY_CAP,
             );
             futures::pin_mut!(stream);
             let obj_ref = stream.next().await.expect("dns_check yielded object ref");

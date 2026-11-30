@@ -33,7 +33,6 @@ use kube::{
     Resource as _,
 };
 use std::{
-    net::SocketAddr,
     sync::Arc,
     time::Duration,
 };
@@ -63,10 +62,10 @@ struct ArgsController {
     #[clap(
         long,
         env = "NAMESERVER_FOR_DNS_CHECK",
-        help = "Nameserver and port to use for DNS checks",
+        help = "Nameserver host or IP (with optional :port, default 53) for DNS checks; use an authoritative Cloudflare nameserver to avoid negative caching",
         default_value = "1.1.1.1:53"
     )]
-    nameserver: SocketAddr,
+    nameserver: dns_check::Nameserver,
 }
 
 #[tokio::main]
@@ -116,7 +115,14 @@ async fn run_controller(
         reconcile_lock: Default::default(),
     });
 
-    let dns_change = dns_check::start_dns_check(context.clone(), dns_check_rx, dns_checks, nameserver);
+    let dns_change = dns_check::start_dns_check(
+        context.clone(),
+        dns_check_rx,
+        dns_checks,
+        nameserver,
+        dns_check::DEFAULT_PENDING_RETRY_INTERVAL,
+        dns_check::DEFAULT_PENDING_RETRY_CAP,
+    );
 
     info!("Starting controller");
 
