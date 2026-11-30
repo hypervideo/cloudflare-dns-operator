@@ -2631,6 +2631,7 @@ mod tests {
 
         let (service, mut api_server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
         let (dns_check_tx, dns_check_rx) = tokio::sync::mpsc::channel(4);
+        let dns_check_tx_api = dns_check_tx.clone();
         let ctx = Arc::new(Context {
             client: kube::Client::new(service, "default"),
             cloudflare_api: cloudflare::CloudflareApi::with_base_url("token".to_string(), &cf.base_url),
@@ -2687,9 +2688,19 @@ mod tests {
                         &Method::PATCH,
                         "/apis/dns.cloudflare.com/v1alpha1/namespaces/app/cloudflarednsrecords/relay-0/status",
                     ) => {
+                        assert_eq!(
+                            dns_check_tx_api.capacity(),
+                            dns_check_tx_api.max_capacity(),
+                            "apply must write status before requesting CheckSingleRecord"
+                        );
                         let bytes = request.into_body().collect_bytes().await.unwrap();
                         let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-                        *patched_status_api.lock().unwrap() = body.get("status").cloned();
+                        let status_val = body.get("status").cloned();
+                        *patched_status_api.lock().unwrap() = status_val.clone();
+                        if let Some(status_val) = status_val {
+                            let parsed: CloudflareDNSRecordStatus = serde_json::from_value(status_val).unwrap();
+                            current_live_api.lock().unwrap().status = Some(parsed);
+                        }
                         let resp = serde_json::to_string(&*current_live_api.lock().unwrap()).unwrap();
                         respond.send_response(
                             Response::builder()
@@ -2729,6 +2740,7 @@ mod tests {
             );
             assert_eq!(status["conditions"][0]["status"], "False");
             assert_eq!(status["conditions"][0]["reason"], "pending");
+            let recreated_after_apply = current_live.lock().unwrap().clone();
 
             // 3. Cleanup for old_record (uid-1) forgets its cached check entry.
             *current_live.lock().unwrap() = old_record.clone();
@@ -2740,14 +2752,13 @@ mod tests {
                 "cleanup should forget deleted record's cached DNS check result"
             );
 
-            // 4. Once a fresh DNS check runs for uid-2 (triggered by step 2), apply marks it Ready.
-            let mut recreated_with_status = recreated;
-            recreated_with_status.status = Some(sample_status("zone-1", "rec-2"));
-            *current_live.lock().unwrap() = recreated_with_status.clone();
+            // 4. Once a fresh DNS check runs for uid-2 (triggered by step 2 after status was written), apply marks it
+            //    Ready.
+            *current_live.lock().unwrap() = recreated_after_apply.clone();
             let obj_ref = stream.next().await.expect("fresh dns_check yielded object ref");
             assert_eq!(obj_ref.name, "relay-0");
 
-            apply(Arc::new(recreated_with_status), ctx.clone())
+            apply(Arc::new(recreated_after_apply), ctx.clone())
                 .await
                 .expect("second apply failed");
             let status = patched_status.lock().unwrap().clone().expect("expected Ready patch");
