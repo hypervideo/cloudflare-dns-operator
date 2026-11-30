@@ -1,5 +1,8 @@
 use crate::{
-    context::Context,
+    context::{
+        dns_lookup_key,
+        Context,
+    },
     dns::lookup as dns_lookup,
     resources::CloudflareDNSRecord,
 };
@@ -13,6 +16,7 @@ use kube::{
     Api,
 };
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     sync::Arc,
     time::Duration,
@@ -43,11 +47,11 @@ pub fn start_dns_check(
         let client = ctx.client.clone();
 
         loop {
-            let resources = tokio::select! {
+            let (resources, is_full_list) = tokio::select! {
                 _ = timer.tick() => {
                     let api = Api::<CloudflareDNSRecord>::all(client.clone());
                     match api.list(&ListParams::default()).await {
-                        Ok(resources) => resources.into_iter().collect(),
+                        Ok(resources) => (resources.into_iter().collect(), true),
                         Err(err) => {
                             error!("Failed to list CloudflareDNSRecord resources: {:?}", err);
                             continue;
@@ -60,7 +64,7 @@ pub fn start_dns_check(
                         DnsCheckRequest::CheckSingleRecord { name, namespace } => {
                             trace!("Request to check single DNS record {}/{}", namespace, name);
                             match Api::<CloudflareDNSRecord>::namespaced(client.clone(), &namespace).get(&name).await {
-                                Ok(resource) => vec![resource],
+                                Ok(resource) => (vec![resource], false),
                                 Err(err) => {
                                     error!("Failed to get CloudflareDNSRecord {}/{}: {}", namespace, name, err);
                                     continue;
@@ -71,9 +75,25 @@ pub fn start_dns_check(
                 }
             };
 
+            if is_full_list {
+                let live_keys: HashSet<String> = resources
+                    .iter()
+                    .filter(|resource| resource.metadata.deletion_timestamp.is_none())
+                    .map(dns_lookup_key)
+                    .collect();
+                ctx.dns_lookup_success
+                    .lock()
+                    .await
+                    .retain(|key, _| live_keys.contains(key));
+            }
+
             debug!("Checking DNS {} CloudflareDNSRecord resources", resources.len());
 
             for resource in resources {
+                if resource.metadata.deletion_timestamp.is_some() {
+                    continue;
+                }
+
                 let Some(name) = resource.metadata.name.clone() else {
                     error!("Resource has no name: {:?}", resource);
                     continue;
@@ -83,43 +103,47 @@ pub fn start_dns_check(
                     continue;
                 };
 
-                let key = format!("{ns}:{name}");
+                let label = format!("{ns}:{name}");
+                let key = dns_lookup_key(&resource);
 
                 if resource.status.clone().is_none() {
                     // Status should be set on first reconcile
-                    warn!("Resource {key:?} has not yet a status");
+                    warn!("Resource {label:?} has not yet a status");
                     continue;
                 };
 
                 let qname = &resource.spec.name;
 
                 let Some(content) = resource.spec.lookup_content(&ctx.client, &ns).await.ok().flatten() else {
-                    error!("unable to resolve content for CloudflareDNSRecord {key:?}");
+                    error!("unable to resolve content for CloudflareDNSRecord {label:?}");
                     continue;
                 };
 
                 let ty = resource.spec.ty.unwrap_or_default();
 
-                let dns_record_data = match dns_lookup::resolve(qname, ty,nameserver).await {
+                let dns_record_data = match dns_lookup::resolve(qname, ty, nameserver).await {
                     Ok(Some(it)) => it,
                     Ok(None) => {
-                        error!("Unable to resolve unsupported DNS record type: {ty:?} for {key:?}");
+                        error!("Unable to resolve unsupported DNS record type: {ty:?} for {label:?}");
                         continue;
                     }
                     Err(err) => {
-                        error!("Failed to resolve DNS record: {err:?} for {key:?}");
+                        error!("Failed to resolve DNS record: {err:?} for {label:?}");
                         Vec::new()
                     }
                 };
 
                 let matches = dns_record_data.contains(&content);
 
-                trace!(?key, ?dns_record_data, ?content, "Matches DNS record?");
-                let mut dns_lookup_success = ctx.dns_lookup_success.lock().await;
-                let matched_before = dns_lookup_success.get(&key).cloned().unwrap_or(false);
-                let changed = matched_before != matches;
-                trace!(?key, ?matches, matched_before, changed, "DNS record matches");
-                dns_lookup_success.insert(key, matches);
+                trace!(?label, ?key, ?dns_record_data, ?content, "Matches DNS record?");
+                let changed = {
+                    let mut dns_lookup_success = ctx.dns_lookup_success.lock().await;
+                    let matched_before = dns_lookup_success.get(&key).cloned().unwrap_or(false);
+                    let changed = matched_before != matches;
+                    trace!(?label, ?key, ?matches, matched_before, changed, "DNS record matches");
+                    dns_lookup_success.insert(key, matches);
+                    changed
+                };
 
                 if changed {
                     yield resource.to_object_ref(());

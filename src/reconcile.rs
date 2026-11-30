@@ -3,7 +3,10 @@ use super::conditions::{
     success_condition,
 };
 use crate::{
-    context::Context,
+    context::{
+        dns_lookup_key,
+        Context,
+    },
     dns::cloudflare::{
         self,
         Zone,
@@ -197,7 +200,7 @@ pub async fn apply(resource: Arc<CloudflareDNSRecord>, ctx: Arc<Context>) -> Res
 
     // -=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-=-
 
-    let status_key = format!("{ns}:{name}");
+    let status_key = dns_lookup_key(&live);
 
     let pending = if ctx.do_dns_check {
         !ctx.dns_lookup_success
@@ -226,6 +229,8 @@ pub async fn apply(resource: Arc<CloudflareDNSRecord>, ctx: Arc<Context>) -> Res
         conditions: Some(vec![condition]),
     };
 
+    write_status(&live, &ctx, status).await?;
+
     if needs_initial_dns_check && ctx.do_dns_check {
         let _ = ctx
             .dns_check_tx
@@ -236,7 +241,7 @@ pub async fn apply(resource: Arc<CloudflareDNSRecord>, ctx: Arc<Context>) -> Res
             .await;
     }
 
-    write_status(&live, &ctx, status).await
+    Ok(())
 }
 
 /// Runs before the resource is deleted. Deletes the DNS record from Cloudflare unless another non-deleting
@@ -245,6 +250,7 @@ pub async fn apply(resource: Arc<CloudflareDNSRecord>, ctx: Arc<Context>) -> Res
 #[instrument(level = "debug", skip_all)]
 pub async fn cleanup(resource: Arc<CloudflareDNSRecord>, ctx: Arc<Context>) -> Result<(), ReconcileError> {
     let _reconcile_guard = ctx.reconcile_lock.lock().await;
+    ctx.dns_lookup_success.lock().await.remove(&dns_lookup_key(&resource));
 
     let ns = resource.metadata.namespace.as_deref().unwrap_or("default");
     let name = resource.metadata.name.as_deref().ok_or_eyre("missing name")?;
@@ -2558,5 +2564,216 @@ mod tests {
         let cf_requests = cf.finish();
         assert!(result.is_ok(), "cleanup failed: {result:?}");
         assert_eq!(cf_requests, vec!["DELETE /zones/zone-1/dns_records/rec-1"]);
+    }
+
+    async fn spawn_mock_a_dns_server(ip: [u8; 4]) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
+                if len < 12 {
+                    continue;
+                }
+                // Find the end of the single question (QNAME terminated by 0, then QTYPE + QCLASS).
+                let mut q_end = 12;
+                while q_end < len && buf[q_end] != 0 {
+                    q_end += 1 + buf[q_end] as usize;
+                }
+                q_end += 1 + 4;
+                if q_end > len {
+                    continue;
+                }
+
+                let mut resp = Vec::with_capacity(q_end + 16);
+                // Transaction ID
+                resp.extend_from_slice(&buf[0..2]);
+                // Flags: QR=1, AA=1, RD=1, RA=1, RCODE=0
+                resp.extend_from_slice(&[0x85, 0x80]);
+                // QDCOUNT=1, ANCOUNT=1, NSCOUNT=0, ARCOUNT=0
+                resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+                // Question section
+                resp.extend_from_slice(&buf[12..q_end]);
+                // Answer: pointer to QNAME at offset 12, TYPE=A, CLASS=IN, TTL=60, RDLENGTH=4, RDATA=ip
+                resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
+                resp.extend_from_slice(&ip);
+                let _ = socket.send_to(&resp, peer).await;
+            }
+        });
+        (addr, handle)
+    }
+
+    #[tokio::test]
+    async fn recreated_record_with_same_name_starts_pending_until_fresh_dns_check() {
+        use futures::StreamExt as _;
+        use std::sync::{
+            Arc as StdArc,
+            Mutex as StdMutex,
+        };
+
+        let (dns_addr, dns_server) = spawn_mock_a_dns_server([1, 2, 3, 4]).await;
+
+        let empty_cf = r#"{"success":true,"errors":[],"messages":[],"result":[]}"#.to_string();
+        let create_cf = json!({
+            "success": true,
+            "errors": [],
+            "messages": [],
+            "result": cf_record_json("rec-2", "relay-0.example.com", "A", "1.2.3.4")
+        })
+        .to_string();
+        let delete_cf = r#"{"success":true,"errors":[],"messages":[],"result":{"id":"rec-1"}}"#.to_string();
+        let cf = MockCloudflare::with_handler(move |method, path| match (method, path) {
+            ("GET", _) => (200, empty_cf.clone()),
+            ("POST", "/zones/zone-1/dns_records") => (200, create_cf.clone()),
+            ("DELETE", "/zones/zone-1/dns_records/rec-1") => (200, delete_cf.clone()),
+            other => panic!("unexpected Cloudflare request: {other:?}"),
+        });
+
+        let (service, mut api_server) = tower_test::mock::pair::<Request<Body>, Response<Body>>();
+        let (dns_check_tx, dns_check_rx) = tokio::sync::mpsc::channel(4);
+        let dns_check_tx_api = dns_check_tx.clone();
+        let ctx = Arc::new(Context {
+            client: kube::Client::new(service, "default"),
+            cloudflare_api: cloudflare::CloudflareApi::with_base_url("token".to_string(), &cf.base_url),
+            do_dns_check: true,
+            dns_check_tx,
+            dns_lookup_success: Default::default(),
+            reconcile_lock: Default::default(),
+        });
+
+        let old_record = named_record(
+            "relay-0",
+            "uid-1",
+            "relay-0.example.com",
+            "1.2.3.4",
+            Some(sample_status("zone-1", "rec-1")),
+        );
+        let recreated = named_record("relay-0", "uid-2", "relay-0.example.com", "1.2.3.4", None);
+
+        let current_live = StdArc::new(StdMutex::new(old_record.clone()));
+        let current_live_api = current_live.clone();
+        let patched_status: StdArc<StdMutex<Option<serde_json::Value>>> = StdArc::new(StdMutex::new(None));
+        let patched_status_api = patched_status.clone();
+
+        let mock_api = tokio::spawn(async move {
+            while let Some((request, respond)) = api_server.next_request().await {
+                let path = request.uri().path();
+                match (request.method(), path) {
+                    (&Method::GET, "/apis/dns.cloudflare.com/v1alpha1/namespaces/app/cloudflarednsrecords/relay-0") => {
+                        let body = serde_json::to_string(&*current_live_api.lock().unwrap()).unwrap();
+                        respond.send_response(
+                            Response::builder()
+                                .status(200)
+                                .body(Body::from(body.into_bytes()))
+                                .unwrap(),
+                        );
+                    }
+                    (&Method::GET, "/apis/dns.cloudflare.com/v1alpha1/cloudflarednsrecords") => {
+                        let live = current_live_api.lock().unwrap().clone();
+                        let list = json!({
+                            "apiVersion": "dns.cloudflare.com/v1alpha1",
+                            "kind": "CloudflareDNSRecordList",
+                            "metadata": {},
+                            "items": [live]
+                        })
+                        .to_string();
+                        respond.send_response(
+                            Response::builder()
+                                .status(200)
+                                .body(Body::from(list.into_bytes()))
+                                .unwrap(),
+                        );
+                    }
+                    (
+                        &Method::PATCH,
+                        "/apis/dns.cloudflare.com/v1alpha1/namespaces/app/cloudflarednsrecords/relay-0/status",
+                    ) => {
+                        assert_eq!(
+                            dns_check_tx_api.capacity(),
+                            dns_check_tx_api.max_capacity(),
+                            "apply must write status before requesting CheckSingleRecord"
+                        );
+                        let bytes = request.into_body().collect_bytes().await.unwrap();
+                        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                        let status_val = body.get("status").cloned();
+                        *patched_status_api.lock().unwrap() = status_val.clone();
+                        if let Some(status_val) = status_val {
+                            let parsed: CloudflareDNSRecordStatus = serde_json::from_value(status_val).unwrap();
+                            current_live_api.lock().unwrap().status = Some(parsed);
+                        }
+                        let resp = serde_json::to_string(&*current_live_api.lock().unwrap()).unwrap();
+                        respond.send_response(
+                            Response::builder()
+                                .status(200)
+                                .body(Body::from(resp.into_bytes()))
+                                .unwrap(),
+                        );
+                    }
+                    (method, path) => panic!("unexpected request: {method} {path}"),
+                }
+            }
+        });
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // 1. Active DNS check succeeds for old_record (uid-1) and caches the positive result.
+            let stream = crate::dns_check::start_dns_check(
+                ctx.clone(),
+                dns_check_rx,
+                Some(std::time::Duration::from_secs(3600)),
+                dns_addr,
+            );
+            futures::pin_mut!(stream);
+            let obj_ref = stream.next().await.expect("dns_check yielded object ref");
+            assert_eq!(obj_ref.name, "relay-0");
+            assert_eq!(ctx.dns_lookup_success.lock().await.len(), 1);
+
+            // 2. A recreated record under the same namespace and name (uid-2) must start pending even if uid-1's
+            // cached check result is still in the map (e.g. from an in-flight check racing with deletion).
+            *current_live.lock().unwrap() = recreated.clone();
+            apply(Arc::new(recreated.clone()), ctx.clone())
+                .await
+                .expect("apply failed");
+            let status = patched_status.lock().unwrap().clone().expect("expected status patch");
+            assert_eq!(
+                status["pending"], true,
+                "recreated record must not reuse old Ready check"
+            );
+            assert_eq!(status["conditions"][0]["status"], "False");
+            assert_eq!(status["conditions"][0]["reason"], "pending");
+            let recreated_after_apply = current_live.lock().unwrap().clone();
+
+            // 3. Cleanup for old_record (uid-1) forgets its cached check entry.
+            *current_live.lock().unwrap() = old_record.clone();
+            cleanup(Arc::new(old_record), ctx.clone())
+                .await
+                .expect("cleanup failed");
+            assert!(
+                ctx.dns_lookup_success.lock().await.is_empty(),
+                "cleanup should forget deleted record's cached DNS check result"
+            );
+
+            // 4. Once a fresh DNS check runs for uid-2 (triggered by step 2 after status was written), apply marks it
+            //    Ready.
+            *current_live.lock().unwrap() = recreated_after_apply.clone();
+            let obj_ref = stream.next().await.expect("fresh dns_check yielded object ref");
+            assert_eq!(obj_ref.name, "relay-0");
+
+            apply(Arc::new(recreated_after_apply), ctx.clone())
+                .await
+                .expect("second apply failed");
+            let status = patched_status.lock().unwrap().clone().expect("expected Ready patch");
+            assert_eq!(
+                status["pending"], false,
+                "fresh DNS check should mark recreated record Ready"
+            );
+            assert_eq!(status["conditions"][0]["status"], "True");
+        })
+        .await
+        .expect("recreated-record DNS check scenario timed out");
+
+        dns_server.abort();
+        drop(ctx);
+        mock_api.await.unwrap();
+        let _ = cf.finish();
     }
 }
