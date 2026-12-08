@@ -506,10 +506,64 @@ mod tests {
         assert_eq!(resolved.port(), 5353);
     }
 
-    async fn spawn_toggleable_dns_server(
-        answers: Arc<StdMutex<HashMap<String, [u8; 4]>>>,
-        query_counts: Arc<StdMutex<HashMap<String, usize>>>,
-    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    fn encode_dns_name(name: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for label in name.trim_end_matches('.').split('.') {
+            assert!(!label.is_empty() && label.len() <= 63);
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    #[derive(Clone)]
+    enum MockAnswer {
+        A([u8; 4]),
+        Aaaa([u8; 16]),
+        Cname(String),
+        Mx(u16, String),
+        Txt(String),
+        Ns(String),
+    }
+
+    impl MockAnswer {
+        fn qtype(&self) -> u16 {
+            match self {
+                Self::A(_) => 1,
+                Self::Ns(_) => 2,
+                Self::Cname(_) => 5,
+                Self::Mx(_, _) => 15,
+                Self::Txt(_) => 16,
+                Self::Aaaa(_) => 28,
+            }
+        }
+
+        fn rdata(&self) -> Vec<u8> {
+            match self {
+                Self::A(ip) => ip.to_vec(),
+                Self::Aaaa(ip) => ip.to_vec(),
+                Self::Cname(target) | Self::Ns(target) => encode_dns_name(target),
+                Self::Mx(pref, exchange) => {
+                    let mut out = pref.to_be_bytes().to_vec();
+                    out.extend_from_slice(&encode_dns_name(exchange));
+                    out
+                }
+                Self::Txt(text) => {
+                    assert!(text.len() <= 255);
+                    let mut out = Vec::with_capacity(1 + text.len());
+                    out.push(text.len() as u8);
+                    out.extend_from_slice(text.as_bytes());
+                    out
+                }
+            }
+        }
+    }
+
+    async fn spawn_mock_dns_server<F>(respond: F) -> (SocketAddr, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(&str, u16) -> Option<MockAnswer> + Send + 'static,
+    {
         let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let addr = socket.local_addr().unwrap();
         let handle = tokio::spawn(async move {
@@ -528,23 +582,26 @@ mod tests {
                     labels.push(String::from_utf8_lossy(&buf[q_end + 1..q_end + 1 + label_len]).to_ascii_lowercase());
                     q_end += 1 + label_len;
                 }
-                q_end += 1 + 4;
-                if q_end > len {
+                if q_end + 5 > len {
                     continue;
                 }
+                let qtype = u16::from_be_bytes([buf[q_end + 1], buf[q_end + 2]]);
+                q_end += 5;
                 let qname = labels.join(".");
-                *query_counts.lock().unwrap().entry(qname.clone()).or_insert(0) += 1;
 
-                let answer_ip = answers.lock().unwrap().get(&qname).copied();
-                let mut resp = Vec::with_capacity(q_end + 16);
+                let mut resp = Vec::with_capacity(q_end + 64);
                 resp.extend_from_slice(&buf[0..2]);
-                if let Some(ip) = answer_ip {
+                if let Some(ans) = respond(&qname, qtype) {
+                    let rdata = ans.rdata();
                     // QR=1, AA=1, RD=1, RA=1, RCODE=0 (NOERROR)
                     resp.extend_from_slice(&[0x85, 0x80]);
                     resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
                     resp.extend_from_slice(&buf[12..q_end]);
-                    resp.extend_from_slice(&[0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04]);
-                    resp.extend_from_slice(&ip);
+                    resp.extend_from_slice(&[0xc0, 0x0c]);
+                    resp.extend_from_slice(&ans.qtype().to_be_bytes());
+                    resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x3c]);
+                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
+                    resp.extend_from_slice(&rdata);
                 } else {
                     // QR=1, AA=1, RD=1, RA=1, RCODE=3 (NXDOMAIN)
                     resp.extend_from_slice(&[0x85, 0x83]);
@@ -555,6 +612,17 @@ mod tests {
             }
         });
         (addr, handle)
+    }
+
+    async fn spawn_toggleable_dns_server(
+        answers: Arc<StdMutex<HashMap<String, [u8; 4]>>>,
+        query_counts: Arc<StdMutex<HashMap<String, usize>>>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        spawn_mock_dns_server(move |qname, _qtype| {
+            *query_counts.lock().unwrap().entry(qname.to_string()).or_insert(0) += 1;
+            answers.lock().unwrap().get(qname).copied().map(MockAnswer::A)
+        })
+        .await
     }
 
     fn make_record(name: &str, uid: &str, dns_name: &str, ip: &str) -> CloudflareDNSRecord {
@@ -874,127 +942,25 @@ mod tests {
         mock_api.await.unwrap();
     }
 
-    fn encode_dns_name(name: &str) -> Vec<u8> {
-        let mut out = Vec::new();
-        for label in name.trim_end_matches('.').split('.') {
-            assert!(!label.is_empty() && label.len() <= 63);
-            out.push(label.len() as u8);
-            out.extend_from_slice(label.as_bytes());
-        }
-        out.push(0);
-        out
-    }
-
-    #[derive(Clone)]
-    enum MockAnswer {
-        A([u8; 4]),
-        Aaaa([u8; 16]),
-        Cname(String),
-        Mx(u16, String),
-        Txt(String),
-        Ns(String),
-    }
-
-    impl MockAnswer {
-        fn qtype(&self) -> u16 {
-            match self {
-                Self::A(_) => 1,
-                Self::Ns(_) => 2,
-                Self::Cname(_) => 5,
-                Self::Mx(_, _) => 15,
-                Self::Txt(_) => 16,
-                Self::Aaaa(_) => 28,
-            }
-        }
-
-        fn rdata(&self) -> Vec<u8> {
-            match self {
-                Self::A(ip) => ip.to_vec(),
-                Self::Aaaa(ip) => ip.to_vec(),
-                Self::Cname(target) | Self::Ns(target) => encode_dns_name(target),
-                Self::Mx(pref, exchange) => {
-                    let mut out = pref.to_be_bytes().to_vec();
-                    out.extend_from_slice(&encode_dns_name(exchange));
-                    out
-                }
-                Self::Txt(text) => {
-                    assert!(text.len() <= 255);
-                    let mut out = Vec::with_capacity(1 + text.len());
-                    out.push(text.len() as u8);
-                    out.extend_from_slice(text.as_bytes());
-                    out
-                }
-            }
-        }
-    }
-
     /// Mock UDP DNS server supporting exact records and RFC 4592 single-parent wildcards (`*.<base>`).
     /// Exact records at a name shadow a wildcard for the same parent, regardless of qtype.
     async fn spawn_wildcard_dns_server(
         records: Arc<StdMutex<HashMap<(String, u16), MockAnswer>>>,
         queries: Arc<StdMutex<Vec<(String, u16)>>>,
     ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let addr = socket.local_addr().unwrap();
-        let handle = tokio::spawn(async move {
-            let mut buf = [0u8; 512];
-            while let Ok((len, peer)) = socket.recv_from(&mut buf).await {
-                if len < 12 {
-                    continue;
-                }
-                let mut q_end = 12;
-                let mut labels = Vec::new();
-                while q_end < len && buf[q_end] != 0 {
-                    let label_len = buf[q_end] as usize;
-                    if q_end + 1 + label_len > len {
-                        break;
-                    }
-                    labels.push(String::from_utf8_lossy(&buf[q_end + 1..q_end + 1 + label_len]).to_ascii_lowercase());
-                    q_end += 1 + label_len;
-                }
-                if q_end + 5 > len {
-                    continue;
-                }
-                let qtype = u16::from_be_bytes([buf[q_end + 1], buf[q_end + 2]]);
-                q_end += 5;
-                let qname = labels.join(".");
-                queries.lock().unwrap().push((qname.clone(), qtype));
-
-                let answer = {
-                    let map = records.lock().unwrap();
-                    let has_exact_owner = map.keys().any(|(owner, _)| owner == &qname);
-                    if has_exact_owner {
-                        map.get(&(qname.clone(), qtype)).cloned()
-                    } else if let Some((_, parent)) = qname.split_once('.') {
-                        map.get(&(format!("*.{parent}"), qtype)).cloned()
-                    } else {
-                        None
-                    }
-                };
-
-                let mut resp = Vec::with_capacity(q_end + 64);
-                resp.extend_from_slice(&buf[0..2]);
-                if let Some(ans) = answer {
-                    let rdata = ans.rdata();
-                    // QR=1, AA=1, RD=1, RA=1, RCODE=0 (NOERROR)
-                    resp.extend_from_slice(&[0x85, 0x80]);
-                    resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
-                    resp.extend_from_slice(&buf[12..q_end]);
-                    resp.extend_from_slice(&[0xc0, 0x0c]);
-                    resp.extend_from_slice(&ans.qtype().to_be_bytes());
-                    resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x3c]);
-                    resp.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-                    resp.extend_from_slice(&rdata);
-                } else {
-                    // QR=1, AA=1, RD=1, RA=1, RCODE=3 (NXDOMAIN)
-                    resp.extend_from_slice(&[0x85, 0x83]);
-                    resp.extend_from_slice(&[0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
-                    resp.extend_from_slice(&buf[12..q_end]);
-                }
-                let _ = socket.send_to(&resp, peer).await;
+        spawn_mock_dns_server(move |qname, qtype| {
+            queries.lock().unwrap().push((qname.to_string(), qtype));
+            let map = records.lock().unwrap();
+            let has_exact_owner = map.keys().any(|(owner, _)| owner == qname);
+            if has_exact_owner {
+                map.get(&(qname.to_string(), qtype)).cloned()
+            } else if let Some((_, parent)) = qname.split_once('.') {
+                map.get(&(format!("*.{parent}"), qtype)).cloned()
+            } else {
+                None
             }
-        });
-        (addr, handle)
+        })
+        .await
     }
 
     #[tokio::test]
@@ -1219,19 +1185,62 @@ mod tests {
             .expect("A is supported");
         assert_eq!(resolved_fqdn, vec!["139.84.239.243".to_string()]);
 
-        // Malformed or non-leftmost wildcards are left unchanged and rejected by rsdns.
+        // Wildcards near the 253-byte DNS name limit shrink the probe label so valid names still resolve.
+        let make_suffix = |len: usize| {
+            let mut labels = Vec::new();
+            let mut remaining = len;
+            while remaining > 63 {
+                labels.push("a".repeat(63));
+                remaining -= 64;
+            }
+            labels.push("b".repeat(remaining));
+            let s = labels.join(".");
+            assert_eq!(s.len(), len);
+            s
+        };
+        for (suffix_len, expect_prefix, expected_label_len) in [(229, true, 23), (230, false, 10), (251, false, 1)] {
+            let suffix = make_suffix(suffix_len);
+            let wildcard = format!("*.{suffix}");
+            records
+                .lock()
+                .unwrap()
+                .insert((wildcard.clone(), 1), MockAnswer::A([139, 84, 239, 243]));
+            let resolved = dns_lookup::resolve(&wildcard, RecordType::A, dns_addr)
+                .await
+                .unwrap_or_else(|err| panic!("wildcard resolve failed for suffix len {suffix_len}: {err:?}"))
+                .expect("A is supported");
+            assert_eq!(resolved, vec!["139.84.239.243".to_string()]);
+            let last_qname = queries.lock().unwrap().last().unwrap().0.clone();
+            let label = last_qname
+                .strip_suffix(&format!(".{suffix}"))
+                .expect("probe must be under long wildcard suffix");
+            assert_eq!(label.len(), expected_label_len);
+            assert_eq!(label.starts_with("cf-dns-check-"), expect_prefix);
+            assert!(last_qname.len() <= 253);
+        }
+
+        // Malformed or rsdns-unsupported wildcards are left unchanged and rejected locally without sending UDP queries.
+        let overlong_wildcard = format!("*.{}", make_suffix(252));
+        let queries_before = queries.lock().unwrap().len();
         for invalid in [
             "*",
             "*.",
             "*..example.com",
             "*.*.types.example.com",
+            "foo.*.types.example.com",
             "*foo.types.example.com",
+            overlong_wildcard.as_str(),
         ] {
             assert!(
                 dns_lookup::resolve(invalid, RecordType::A, dns_addr).await.is_err(),
                 "expected invalid wildcard {invalid:?} to fail resolution"
             );
         }
+        assert_eq!(
+            queries.lock().unwrap().len(),
+            queries_before,
+            "invalid wildcards must fail client-side without sending UDP queries"
+        );
 
         dns_server.abort();
         drop(dns_check_tx);

@@ -77,21 +77,34 @@ pub async fn check_dns_record(
 }
 
 const WILDCARD_PROBE_PREFIX: &str = "cf-dns-check-";
+// RFC 1035 limits a domain name to 255 wire bytes (253 textual bytes without a trailing dot).
+const DNS_MAX_NAME_LEN: usize = 253;
 
 /// Returns the domain name to query for `record_name`.
 ///
 /// For a wildcard (`*.example.com`), replaces the leading `*` label with a fresh random probe label
-/// (`cf-dns-check-<random>.example.com`) so each check tests the wildcard without hitting specific records or reusing a
-/// negatively cached probe name. Non-wildcard names are returned unchanged.
+/// (`cf-dns-check-<random>.example.com`, or a shorter random alphanumeric label when the parent domain is near the
+/// 253-byte DNS limit) so each check tests the wildcard without hitting specific records or reusing a negatively cached
+/// probe name. Non-wildcard and malformed names are returned unchanged.
 fn query_name(record_name: &str) -> Cow<'_, str> {
     let trimmed = record_name.trim();
     let Some(suffix) = trimmed.strip_prefix("*.") else {
         return Cow::Borrowed(record_name);
     };
-    if suffix.starts_with('.') || suffix.trim_end_matches('.').is_empty() || suffix.contains('*') {
+    if suffix.is_empty() || suffix.starts_with('.') || suffix.contains('*') {
         return Cow::Borrowed(record_name);
     }
-    Cow::Owned(format!("{WILDCARD_PROBE_PREFIX}{}.{suffix}", super::util::id()))
+    let suffix_len = suffix.strip_suffix('.').unwrap_or(suffix).len();
+    let max_label_len = (DNS_MAX_NAME_LEN - 1).saturating_sub(suffix_len).min(63);
+    if max_label_len == 0 {
+        return Cow::Borrowed(record_name);
+    }
+    let id = super::util::id();
+    if WILDCARD_PROBE_PREFIX.len() + id.len() <= max_label_len {
+        Cow::Owned(format!("{WILDCARD_PROBE_PREFIX}{id}.{suffix}"))
+    } else {
+        Cow::Owned(format!("{}.{suffix}", &id[..max_label_len.min(id.len())]))
+    }
 }
 
 async fn get_a_records(qname: &str, nameserver: SocketAddr) -> Result<Vec<A>> {
