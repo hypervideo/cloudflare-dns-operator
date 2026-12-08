@@ -4,10 +4,10 @@
 }:
 
 rustPlatform.buildRustPackage {
-  version = "0.1.22";
+  version = "0.1.23";
   pname = name;
 
-  cargoHash = "sha256-B+0KGXCvfjwkHVdvAiwJ4t4H/b9IsNQS+7W5UQH+Mqs=";
+  cargoHash = "sha256-NuV5GOu0vXu2os7Ul+iOYCOcaagjnAUFrjIYLtHLYP4=";
   src = ../.;
 
   meta = with lib; {
