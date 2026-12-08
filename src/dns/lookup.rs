@@ -21,6 +21,7 @@ use rsdns::{
     },
 };
 use std::{
+    borrow::Cow,
     net::SocketAddr,
     time::Duration,
 };
@@ -75,36 +76,56 @@ pub async fn check_dns_record(
     }
 }
 
+const WILDCARD_PROBE_PREFIX: &str = "cf-dns-check-";
+
+/// Returns the domain name to query for `record_name`.
+///
+/// For a wildcard (`*.example.com`), replaces the leading `*` label with a fresh random probe label
+/// (`cf-dns-check-<random>.example.com`) so each check tests the wildcard without hitting specific records or reusing a
+/// negatively cached probe name. Non-wildcard names are returned unchanged.
+fn query_name(record_name: &str) -> Cow<'_, str> {
+    let trimmed = record_name.trim();
+    let Some(suffix) = trimmed.strip_prefix("*.") else {
+        return Cow::Borrowed(record_name);
+    };
+    if suffix.starts_with('.') || suffix.trim_end_matches('.').is_empty() || suffix.contains('*') {
+        return Cow::Borrowed(record_name);
+    }
+    Cow::Owned(format!("{WILDCARD_PROBE_PREFIX}{}.{suffix}", super::util::id()))
+}
+
 async fn get_a_records(qname: &str, nameserver: SocketAddr) -> Result<Vec<A>> {
+    let probe = query_name(qname);
     let config = ClientConfig::with_nameserver(nameserver);
     let mut client = Client::new(config).await?;
-    let rrset = client.query_rrset::<A>(qname, Class::IN).await?;
+    let rrset = client.query_rrset::<A>(&probe, Class::IN).await?;
     Ok(rrset.rdata)
 }
 
 /// Resolve a DNS record using the specified nameserver. Will stringify the result according to [RFC 1035](https://datatracker.ietf.org/doc/html/rfc1035).
 pub async fn resolve(qname: &str, ty: RecordType, nameserver: SocketAddr) -> rsdns::Result<Option<Vec<String>>> {
-    debug!(?qname, ?ty, "DNS record lookup...");
+    let probe = query_name(qname);
+    debug!(record_name = qname, qname = %probe, ?ty, "DNS record lookup...");
 
     let config = ClientConfig::with_nameserver(nameserver);
     let mut client = Client::new(config).await?;
 
     let result = match ty {
         RecordType::A => {
-            let result = client.query_rrset::<A>(qname, Class::IN).await?;
+            let result = client.query_rrset::<A>(&probe, Class::IN).await?;
             result.rdata.iter().map(|a| a.address.to_string()).collect()
         }
         RecordType::AAAA => {
-            let result = client.query_rrset::<Aaaa>(qname, Class::IN).await?;
+            let result = client.query_rrset::<Aaaa>(&probe, Class::IN).await?;
             result.rdata.iter().map(|a| a.address.to_string()).collect()
         }
         RecordType::CNAME => {
-            let result = client.query_rrset::<Cname>(qname, Class::IN).await?;
+            let result = client.query_rrset::<Cname>(&probe, Class::IN).await?;
             result.rdata.iter().map(|cname| cname.cname.to_string()).collect()
         }
 
         RecordType::MX => {
-            let result = client.query_rrset::<Mx>(qname, Class::IN).await?;
+            let result = client.query_rrset::<Mx>(&probe, Class::IN).await?;
             result
                 .rdata
                 .iter()
@@ -113,7 +134,7 @@ pub async fn resolve(qname: &str, ty: RecordType, nameserver: SocketAddr) -> rsd
         }
 
         RecordType::TXT => {
-            let result = client.query_rrset::<Txt>(qname, Class::IN).await?;
+            let result = client.query_rrset::<Txt>(&probe, Class::IN).await?;
             result
                 .rdata
                 .iter()
@@ -122,7 +143,7 @@ pub async fn resolve(qname: &str, ty: RecordType, nameserver: SocketAddr) -> rsd
         }
 
         RecordType::NS => {
-            let result = client.query_rrset::<Ns>(qname, Class::IN).await?;
+            let result = client.query_rrset::<Ns>(&probe, Class::IN).await?;
             result.rdata.iter().map(|mx| mx.nsdname.to_string()).collect()
         }
 
